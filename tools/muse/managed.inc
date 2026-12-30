@@ -53,7 +53,7 @@ static void managedRequest(SOCKET client) {
     generateLocal(client,body);
 }
 int main(int argc,char** argv) {
-    if((argc!=9 && (argc!=11 || std::string(argv[9])!="--vision-pack")) || std::string(argv[1])!="--port" || std::string(argv[3])!="--api-key-file" ||
+    if((argc!=9 && (argc!=11 || std::string(argv[9])!="--mmproj")) || std::string(argv[1])!="--port" || std::string(argv[3])!="--api-key-file" ||
         std::string(argv[5])!="--model" || std::string(argv[7])!="--context") return 2;
     auto visible=std::getenv("CUDA_VISIBLE_DEVICES");
     if(!visible || !*visible || std::string(visible).find(',') != std::string::npos) return 3;
