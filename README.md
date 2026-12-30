@@ -1,5 +1,7 @@
 # Sneo
 
+**Fork addition:** [Muse Glimmer vision and reasoning on Windows](tools/muse/README.md). Build the optional loopback worker from source for image input. Upstream release binaries do not include these changes.
+
 Run big AI models on your own PC. Sneo is an engine and a desktop app with a coding agent. What does not fit in the video memory goes to the RAM, the CPU and the SSD, so a 70 GB model runs on a 24 GB card. It reads GGUF files directly, with nothing to convert.
 
 Made by Oscar Santana, a developer from the Dominican Republic: [LinkedIn](https://www.linkedin.com/in/oscar-santana-b1503436b/) · [sneo.dev](https://sneo.dev) · [Discord](https://discord.gg/ddjh9JQDY9)

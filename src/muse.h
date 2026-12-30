@@ -677,7 +677,7 @@ extern "C" __global__ void __launch_bounds__(256) museLook(const float* query,co
     int oldest=max(0,base+(depths?depths[own]:own)+1-window),newest=masks?base+rows-1:base+own;
     u32 family=masks?masks[own]:0xffffffffu;
     // de la primera pagina que ve la fila de arriba a la ultima que ve la de abajo
-    int page=max(0,base+(depths?depths[first]:first)+1-window)/PAGE,end=(masks?base+rows:base+min(first+8,rows))+PAGE-1;
+    int page=max(0,base+(depths?0:first)+1-window)/PAGE,end=(masks?base+rows:base+min(first+8,rows))+PAGE-1;
     int pages=end/PAGE-page,stop=page+(int)((u64)pages*(blockIdx.x+1)/gridDim.x);
     page+=(int)((u64)pages*blockIdx.x/gridDim.x);
     float mix[16][4]={},top[2]={-1.e30f,-1.e30f},mass[2]={0.f,0.f};
@@ -1301,7 +1301,31 @@ extern "C" __global__ void __launch_bounds__(512) museTop(const float* logits,in
         }
     }
     __syncthreads();
-    int count=min(found,1024);
+    // On overflow, select exactly from the whole row. All threads take this branch.
+    if(found>1024){
+        out+=(u64)blockIdx.x*2*keep;
+        for(int k=0;k<keep;k++){
+            MuseBid candidate={-1.e30f,0x7fffffff};
+            for(int i=t;i<vocab;i+=512){
+                MuseBid now={row[i],i};
+                if((!k||museOver(least,now))&&museOver(now,candidate)) candidate=now;
+            }
+            best[t]=candidate;
+            __syncthreads();
+            for(int stride=256;stride;stride>>=1){
+                if(t<stride&&museOver(best[t+stride],best[t])) best[t]=best[t+stride];
+                __syncthreads();
+            }
+            if(!t){
+                least=best[0];
+                out[k]=cap*tanhf(least.value*scale/cap);
+                out[keep+k]=__int_as_float(least.word);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    int count=found;
     out+=(u64)blockIdx.x*2*keep;
     for(int i=t;i<count;i+=512){
         int rank=museRank(list,count,list[i]);
@@ -1716,6 +1740,9 @@ inline bool GpuModel::loadMuse(int threads) {
     auto fits = [&] {
         uint64_t caches = museFlash ? 5 * 8ULL * 1024 * museDraftSpan : 0;
         for(int64_t local : museLocal) caches += museCell() * (local ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit);
+#ifdef SNEO_MANAGED_MUSE
+        if(vision) caches += 1ull<<30;
+#endif
         return others + caches <= freeNow;
     };
     int askedContext = contextLimit;
@@ -1865,7 +1892,11 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
     }
     auto embed = findTensor(file, "token_embd.weight");
     for(size_t i = 0; i < ids.size(); i++) {
-        if(ids[i] < 0 || ids[i] >= embed->dims[1] || positions[i] < 0 || positions[i] >= contextLimit || positions[i] != tokens.size() + (tree ? museDepths[i] : i)) {
+        bool image = false;
+#ifdef SNEO_MANAGED_MUSE
+        image = ids[i] < 0 && !proposal && !tree && vision && museImageRow(ids[i]);
+#endif
+        if((!image && (ids[i] < 0 || ids[i] >= embed->dims[1])) || positions[i] < 0 || positions[i] >= contextLimit || positions[i] != tokens.size() + (tree ? museDepths[i] : i)) {
             problem = "Invalid Muse token or non-contiguous context";
             return {};
         }
@@ -1878,12 +1909,24 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
     for(size_t at = 0; at < ids.size(); at += chunk) {
         int n = (int)std::min<size_t>(chunk, ids.size() - at);
         bool last = at + n == ids.size();
+        bool mixed = false;
         std::vector<float> rows(n * width);
         for(int j = 0; j < n; j++) {
+#ifdef SNEO_MANAGED_MUSE
+            if(ids[at+j]<0){
+                mixed=true;
+                memcpy(rows.data()+j*width,museImageRow(ids[at+j]),width*sizeof(float));
+                continue;
+            }
+#endif
             auto data = maps[embed->file].base + embed->offset + ids[at + j] * (embed->bytes / embed->dims[1]);
             dequantRow(embed->type, data, rows.data() + j * width, width);
         }
-        if(!keepReading(at) || cudaLink().copyUp(museInput, rows.data(), 4 * rows.size()) || cudaLink().copyUp(musePos, &positions[at], 4)) {
+        bool cancelled = false;
+#ifdef SNEO_MANAGED_MUSE
+        cancelled = museClient!=INVALID_SOCKET && ids.size()>32 && museCancelled();
+#endif
+        if(!keepReading(at) || cancelled || cudaLink().copyUp(museInput, rows.data(), 4 * rows.size()) || cudaLink().copyUp(musePos, &positions[at], 4)) {
             problem = "Muse input interrupted";
             reset();
             return {};
@@ -2073,7 +2116,14 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             bool bricks = museMatrix.count("blk.0.attn_q.weight.bricks") != 0;
             uint64_t treeMasks = tree ? museTree + 128 : 0;
             int units = width / 256;
-            norm(museInput, none, museInput);
+            if(!mixed) norm(museInput, none, museInput);
+            else for(int j=0;j<n;){
+                if(ids[at+j]<0){ ++j; continue; }
+                int begin=j;
+                while(j<n && ids[at+j]>=0) ++j;
+                uint64_t ptr=museInput+4ull*width*begin;
+                go("museRms", j-begin, 1, 256, 1, ptr, none, ptr, width, museEps, none);
+            }
             if(width <= 12288) {
                 if(bricks)
                     go("museSliceNorm", n, 1, 32, units, museInput, matrix("blk.0.attn_norm"), musePacked, units, museEps, none);
@@ -2195,7 +2245,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
         if(proposing && cudaLink().copyUp(museChoices, ids.data(), 4)) return {};
         int graphId = greedyVerify ? 200 : proposing ? 100 : n + (tree ? 1000 : 0) + (last ? 0 : 2000) + (narrow ? 10000 * shortlist : 0) + (everyRow ? 0 : 4000) + (distant ? 8000 : 0);
         bool capture = proposing || greedyVerify || n == 1 || (everyRow && n <= verifyLimit);
-        if(!capture || !useGraphs || profile || graphless.count(graphId))
+        if(mixed || !capture || !useGraphs || profile || graphless.count(graphId))
             step();
         else if(!replay(tokenGraphs[graphId], step)) {
             graphless.insert(graphId);

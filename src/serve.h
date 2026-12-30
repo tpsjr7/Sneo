@@ -192,7 +192,7 @@ inline std::vector<std::pair<int, double>> buildChoices(std::vector<float>& logi
 
     std::vector<int> order(logits.size());
     for(size_t i = 0; i < order.size(); i++) order[i] = (int)i;
-    size_t keep = req.topK > 0 && req.topK < (int)order.size() ? (size_t)req.topK : std::min<size_t>(order.size(), 1024);
+    size_t keep = req.topK > 0 && req.topK < (int)order.size() ? (size_t)req.topK : order.size();
     std::partial_sort(order.begin(), order.begin() + keep, order.end(), [&](int a, int b){ return logits[a] > logits[b]; });
     order.resize(keep);
     std::vector<float> sorted(keep);

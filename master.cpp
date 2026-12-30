@@ -3,6 +3,9 @@
 #include "src/gguf.h"
 #include "src/pool.h"
 #include "src/residency.h"
+#ifdef SNEO_MANAGED_MUSE
+#include "tools/muse/muse_media.h"
+#endif
 #include "src/brain.h"
 #include "src/tokenizer.h"
 #include "src/chat.h"
@@ -779,7 +782,11 @@ void loadBrain(std::string path, uint64_t ticket) {
         releaseNodes();
         brainState = -1;
         brainProblem = brain.problem;
+#ifdef SNEO_MANAGED_MUSE
+        std::cerr << "Load failed; supervisor owns restarts" << std::endl;
+#else
         restartEngine(path);
+#endif
         return;
     }
     if(loaded) SetEnvironmentVariableA("SNEO_RESTARTED", nullptr);
@@ -2287,6 +2294,22 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         replyHttp(client, 400, problemJson(error));
         return;
     }
+#ifdef SNEO_MANAGED_MUSE
+    MuseImages images;
+    std::vector<int> expanded;
+    if(!shown.empty()){
+        if(!brain.gpu->vision || !useCuda()){
+            replyHttp(client,400,problemJson("Vision unavailable"));return;
+        }
+        museClient=client;
+        expanded=words->encode(prompt,true);
+        const int limit=brain.gpu->contextLimit;
+        if(expanded.size()>=size_t(limit) || !images.expand(shown,expanded,limit,error) ||
+           expanded.size()+48ull+request.maxTokens>size_t(limit)){
+            replyHttp(client,400,problemJson(error.empty()?"Expanded images and output exceed context":error));return;
+        }
+    }
+#else
     std::vector<int> seen;
     if(!shown.empty() && (!brain.gpu || !brain.gpu->seeing)){
         // hy4 no tiene lector de imagenes: pedir que se prenda vision no sirve si ya esta prendido
@@ -2309,6 +2332,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         const auto& picture = brain.gpu->pictures[slot];
         std::cout << "picture " << seen.size() << ": " << picture.wide * 32 << "x" << picture.high * 32 << ", " << picture.wide * picture.high << " cells, read in " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - looked).count() << " ms" << std::endl;
     }
+#endif
 
     {
         std::lock_guard<std::mutex> guard(engine.lock);
@@ -2337,6 +2361,12 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                     : brain.problem;
     };
     hooks.render = [&](const GenerateRequest&){ return prompt; };
+#ifdef SNEO_MANAGED_MUSE
+    hooks.encode = [&](const std::string& text){
+        if(!expanded.empty() && text==prompt) return std::move(expanded);
+        return tokenizer.encode(text,true);
+    };
+#else
     int picturePad = seen.empty() ? -1 : tokenizer.find("<|image_pad|>");
     hooks.encode = [&](const std::string& text){
         std::vector<int> ids = tokenizer.encode(text, true);
@@ -2354,6 +2384,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         }
         return cells;
     };
+#endif
     hooks.piece = [&](int id){ return stream.push(tokenizer.tokenText(id)); };
     hooks.tokenText = [&](int id){ return tokenizer.tokenText(id); };
     if(hyModel){
@@ -2364,13 +2395,14 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.closeThinking = hyMark("think", true);
     }
     bool withTools = request.tools.kind == JSON_LIST && !request.tools.items.empty(), nemoCalling = false, museHeader = true;
-    std::string museTarget;
+    bool directTool = options.muse && withTools && !options.thinking.value_or(true);
+    std::string museTarget = directTool ? "to=" : "";
     if(options.muse){
         hooks.toolOpen = "<atem:function_calls>";
         hooks.toolClose = "</atem:function_calls>";
         hooks.closeThinking = "<|eom|>";
         hooks.thinkClose = "<|eom|>";
-        if(withTools){
+        if(withTools || museReason(options)){
             // cada mensaje empieza diciendo a quien va, eso no se muestra
             int start = tokenizer.find("<|start|>"), body = tokenizer.find("<|message|>"), next = tokenizer.find("<|eom|>");
             hooks.piece = [&, start, body, next](int id){
@@ -2516,11 +2548,15 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             // las ultimas 500 se pueden quitar sin leer nada otra vez
             if(!side && valid < had && had - valid <= 500) brain.tokens().resize(valid);
         }
+        const bool chooseRecipient = first && directTool;
         std::vector<int> feed = ids;
         auto run = [&](const std::vector<int>& part) {
             std::vector<int> positions(part.size());
             for(size_t i = 0; i < part.size(); i++) positions[i] = (int)(brain.tokens().size() + i);
             logits = brain.forward(part, positions);
+            // Only the prompt's final logits choose the initial tool/user recipient.
+            if(chooseRecipient && !logits.empty() && brain.tokens().size()==ids.size())
+                dropWord(logits,brain.gpu->shortlist,tokenizer.find("self"));
             if(noThought >= 0 && !logits.empty()) dropWord(logits, brain.gpu->shortlist, noThought);
             // inkling a veces corta la llamada a medias: no puede terminar hasta cerrar las llaves
             if(inkPart == 4 && !logits.empty() && (inkCall.empty() || inkCall.back() != '}')){
@@ -2822,6 +2858,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     }
     if(brain.gpu) brain.gpu->shortlist = request.shortlist;
     GenerateResult result = runGenerate(client, request, hooks);
+    if(result.finish=="error" || result.clientGone){
+        brain.reset(); boundary.clear(); turnBoundary.clear();
+    }
     if(brain.gpu) brain.gpu->shortlist = 0;
     record.durationMs = nowMs() - start;
     bool split = brain.gpu && brain.gpu->remote;
@@ -2896,6 +2935,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     }
 }
 
+#ifdef SNEO_MANAGED_MUSE
+#include "tools/muse/managed.inc"
+#else
 void handleClient(SOCKET client) {
     HttpRequest req;
     if(!readHttp(client, req)){
@@ -3901,3 +3943,4 @@ int main(int argc, char* argv[]) {
         std::thread(handleClient, client).detach();
     }
 }
+#endif

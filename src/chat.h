@@ -837,10 +837,17 @@ inline std::string museText(std::string text) {
     return text;
 }
 
+inline bool museReason(const ChatOptions& o){
+    return o.thinking.value_or(!o.effort.empty());
+}
 inline std::string museGuide(const Json& messages, const Json& tools, const ChatOptions& options) {
     std::string out, error;
     const Json& lead = messages.items[0];
     if(lead["role"].str() == "system" && renderContent(lead["content"], true, out, error) && !out.empty()) out = museText(out) + "\n\n";
+    if(tools.items.empty()){
+        std::string strength = options.effort=="low" ? "8" : options.effort=="high" ? "256" : options.effort=="xhigh" ? "512" : "32";
+        return out + "Reasoning strength: "+strength+".\n\nUse the appropriate recipient for each message:\n- \"self\": private reasoning and tool planning.\n- \"user\": messages that end the assistant turn.\n\n# Valid recipients: \"self\", \"user\".";
+    }
     out += "In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
     std::string first;
     for(const Json& tool : tools.items){
@@ -851,7 +858,10 @@ inline std::string museGuide(const Json& messages, const Json& tools, const Chat
         out += museText("\n{\"name\": " + quoteJson(f["name"].str()) + ", \"description\": " + quoteJson(f["description"].str()) + ", \"parameters\": " + shape + "}");
     }
     out += "\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
-    std::string strength = !options.thinking.value_or(true) || options.effort == "low" ? "8" : options.effort == "high" ? "256" : options.effort == "xhigh" ? "512" : "32";
+    if(!options.thinking.value_or(true)){
+        return out+"\n\nCall a tool when needed or answer the user directly.\n\n# Valid recipients: \"[func_name] (e.g., "+museText(first)+")\", \"user\".";
+    }
+    std::string strength = options.effort == "low" ? "8" : options.effort == "high" ? "256" : options.effort == "xhigh" ? "512" : "32";
     out += "\n\nReasoning strength: " + strength + ".\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., " + museText(first) + ")\", \"user\".";
     return out;
 }
@@ -986,17 +996,26 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
         }
         prompt.clear();
         bool withTools = tools.kind == JSON_LIST && !tools.items.empty();
-        if(withTools) prompt = "<|start|>system<|message|>" + museGuide(messages, tools, options) + "<|eot|>";
+        bool recipients = withTools || museReason(options);
+        if(recipients) prompt = "<|start|>system<|message|>" + museGuide(messages, tools, options) + "<|eot|>";
         for(size_t i = 0; i < messages.items.size(); i++){
             const Json& item = messages.items[i];
             std::string role = item["role"].str(), content;
-            if(withTools && i == 0 && role == "system") continue;
-            if(role != "system" && role != "user" && role != "assistant" && role != "tool"){
-                error = "Unsupported Muse role " + role;
-                return false;
+            if(recipients && i == 0 && role == "system") continue;
+            if(item["content"].kind==JSON_LIST){
+                std::string text;
+                for(const auto& part:item["content"].items){
+                    if(part["type"].str()=="image_url"){
+                        if(role=="system"){error="Images in system messages are unsupported";return false;}
+                        content+=museText(text)+"<|image_start|><|patch|><|image_end|>";
+                        text.clear();
+                    }else text+=part["text"].str();
+                }
+                content+=museText(text);
+            }else{
+                if(!renderContent(item["content"],role == "system",content,error)) return false;
+                content=museText(content);
             }
-            if(!renderContent(item["content"],role == "system",content,error)) return false;
-            content = museText(content);
             if(role == "tool"){
                 std::string name = item["name"].str();
                 if(name.empty()){
@@ -1020,7 +1039,7 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
             if(role=="assistant"){
                 const Json& calls = item["tool_calls"];
                 std::string reasoning = item["reasoning_content"].str();
-                if(!reasoning.empty() && withTools) prompt += "<|start|>assistant to=self<|message|>" + museText(reasoning) + "<|eom|>";
+                if(!reasoning.empty() && recipients && options.thinking.value_or(true)) prompt += "<|start|>assistant to=self<|message|>" + museText(reasoning) + "<|eom|>";
                 if(!calls.items.empty()){
                     if(!content.empty()) prompt += "<|start|>assistant to=commentary<|message|>" + content + "<|eom|>";
                     for(size_t c = 0; c < calls.items.size(); c++){
@@ -1041,7 +1060,9 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
             prompt += "<|start|>"+role+"<|message|>"+content+"<|eot|>";
         }
         // con herramientas el modelo elige a quien le habla: a si mismo, a una herramienta o al usuario
-        prompt += withTools ? "<|start|>assistant" : "<|start|>assistant to=user<|message|>";
+        if(withTools && !options.thinking.value_or(true))
+            prompt += "<|start|>assistant to=";
+        else prompt += recipients ? "<|start|>assistant" : "<|start|>assistant to=user<|message|>";
         return true;
     }
     if(options.deep) return renderDeep(messages, tools, options, prompt, error);

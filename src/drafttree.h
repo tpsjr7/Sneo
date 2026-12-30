@@ -68,7 +68,7 @@ struct DraftEcho {
         float all = 0;
         for(int n = 0, i = (int)found->second.size() - 1; i >= 0 && n < 64; i--){
             int at = found->second[i], length = 2;
-            if(at + 1 >= (int)text.size()) continue;
+            if(at + 1 >= (int)text.size() || text[at+1]<0) continue;
             while(length < REACH && at >= length && text[at - length] == word(size - 1 - length)) length++;
             auto vote = std::find_if(votes.begin(), votes.end(), [&](auto& v){ return v.first == text[at + 1]; });
             if(vote == votes.end()) vote = votes.insert(votes.end(), {text[at + 1], 0.f});
